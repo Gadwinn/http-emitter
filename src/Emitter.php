@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace G\Http\Emitter;
 
-use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\{ResponseInterface, StreamInterface};
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -21,6 +21,8 @@ class Emitter implements EmitterInterface
 
     protected const WILDCARD = '*';
     protected const HEADER_SET_COOKIE = 'set-cookie';
+    protected const HEADER_CONTENT_LENGTH = 'content-length';
+    protected const STATUS_PARTIAL_CONTENT = 206;
 
     /**
      * @var array<string,mixed>
@@ -61,8 +63,9 @@ class Emitter implements EmitterInterface
         if ($this->headersSent($filename, $line)) {
             $this->error('Unable to emit headers. Headers sent in file=' . $filename . ' on line=' . $line);
         } else {
-            $this->emitStatusLine($response);
+            // Last: a Location or WWW-Authenticate header makes PHP forget the reason phrase
             $this->emitHeaders($response);
+            $this->emitStatusLine($response);
         }
 
         $this->flush();
@@ -100,17 +103,43 @@ class Emitter implements EmitterInterface
      */
     protected function emitHeaders(ResponseInterface $response): void
     {
+        $statusCode = $response->getStatusCode();
+        // Something was already echoed: it is sent before the body, so the length is wrong.
+        $strayOutput = $this->hasStrayOutput();
+
         foreach ($response->getHeaders() as $name => $values) {
             $name = (string) $name;
+            $lowercaseName = strtolower($name);
+
+            if ($strayOutput && $lowercaseName === self::HEADER_CONTENT_LENGTH) {
+                continue;
+            }
+
             // The first value replaces a header already set through header() (PHP defaults,
             // session...), except for cookies, which must all be kept.
-            $replace = strtolower($name) !== self::HEADER_SET_COOKIE;
+            $replace = $lowercaseName !== self::HEADER_SET_COOKIE;
             // One line per value: joining them with commas would break Set-Cookie.
             foreach ($values as $value) {
-                $this->sendHeader($name . ': ' . $value, $replace);
+                // PHP turns the status into 302 for Location and 401 for WWW-Authenticate
+                // unless the code is given each time.
+                $this->sendHeader($name . ': ' . $value, $replace, $statusCode);
                 $replace = false;
             }
         }
+    }
+
+    /**
+     * Tell whether an output buffer already holds something.
+     */
+    protected function hasStrayOutput(): bool
+    {
+        foreach (ob_get_status(true) as $buffer) {
+            if (is_array($buffer) && ($buffer['buffer_used'] ?? 0) > 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -160,51 +189,56 @@ class Emitter implements EmitterInterface
             return;
         }
 
+        $body = $response->getBody();
         $range = $this->getRange($response);
 
-        $body = $response->getBody();
-
-        if (!$body->isSeekable()) {
-            if ($range) {
-                echo substr($body->getContents(), $range['start'], $range['size']);
-                return;
-            }
-
-            // Stream it chunk by chunk rather than loading it whole in memory
-            while (!$body->eof()) {
-                echo $body->read($this->options['maxBufferLength']);
-            }
+        if ($range && $body->getSize() !== $range['size']) {
+            $this->emitRange($body, $range['start'], $range['size']);
             return;
         }
 
-        if ($range) {
-            $pos = $range['start'];
-            $body->seek($pos);
-            while (!$body->eof() && $pos <= $range['end']) {
-                if ($pos + $this->options['maxBufferLength'] > $range['end']) {
-                    echo $body->read($range['end'] - $pos + 1);
-                    break;
-                }
-
-                echo $body->read($this->options['maxBufferLength']);
-                $pos = $body->tell();
-            }
-        } else {
+        if ($body->isSeekable()) {
             $body->rewind();
-            while (!$body->eof()) {
-                echo $body->read($this->options['maxBufferLength']);
+        }
+
+        while (!$body->eof()) {
+            echo $body->read($this->options['maxBufferLength']);
+        }
+    }
+
+    /**
+     * Emit a part of the body, chunk by chunk. A stream may return less than what is asked.
+     */
+    protected function emitRange(StreamInterface $body, int $start, int $size): void
+    {
+        if ($body->isSeekable()) {
+            $body->seek($start);
+        } else {
+            while ($start > 0 && !$body->eof()) {
+                $start -= strlen($body->read(min($start, $this->options['maxBufferLength'])));
             }
+        }
+
+        while ($size > 0 && !$body->eof()) {
+            $chunk = $body->read(min($size, $this->options['maxBufferLength']));
+            $size -= strlen($chunk);
+            echo $chunk;
         }
     }
 
     /**
      * @param ResponseInterface $response
      *
-     * @return array<string,mixed> Empty when there is no usable `bytes` range
+     * @return array{}|array{unit:string,start:int,end:int,length:int,size:int} Empty when there is
+     *     no usable `bytes` range. RFC 9110 §14.4: the field has no meaning outside a 206 response
+     *     (and a 416 one, which has no range to emit).
      */
     protected function getRange(ResponseInterface $response): array
     {
-        if (!$response->hasHeader('Content-Range')) {
+        if (
+            $response->getStatusCode() !== self::STATUS_PARTIAL_CONTENT
+            || !$response->hasHeader('Content-Range')
+        ) {
             return [];
         }
 
@@ -213,10 +247,11 @@ class Emitter implements EmitterInterface
             return [];
         }
 
+        // A last position too large for an integer would make the size a float
         $range = [
             'unit' => 'bytes',
             'start' => (int) $matches['start'],
-            'end' => (int) $matches['end'],
+            'end' => min((int) $matches['end'], PHP_INT_MAX - 1),
             'length' => $matches['length'] !== self::WILDCARD ? (int) $matches['length'] : 0,
         ];
 

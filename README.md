@@ -26,7 +26,9 @@ $emitter = new Emitter();
 $emitter->emit($response);
 ```
 
-Each header value is sent on its own line, so several `Set-Cookie` headers are emitted correctly. A header of the response replaces one previously set with `header()`, except cookies, which are all kept.
+Each header value is sent on its own line, so several `Set-Cookie` headers are emitted correctly. A header of the response replaces one previously set with `header()`, except cookies, which are all kept. The status code and reason phrase are those of the response, even with `Location` or `WWW-Authenticate`, which make PHP change it.
+
+Something echoed before `emit()` (a debug dump) goes out before the body; `Content-Length` is then omitted so that the body is not cut.
 
 ---
 
@@ -67,6 +69,8 @@ Chunk size in bytes used when streaming the body. Defaults to `8192`. Must be a 
 $emitter = new Emitter(['maxBufferLength' => 65536]); // 64 KB chunks
 ```
 
+An unlimited `ob_start()` still open at that time keeps the whole body in memory: close it before emitting a large file.
+
 ---
 
 ### End of the response
@@ -82,7 +86,9 @@ only: the worker keeps serving the next ones.
 
 ### Partial content (Content-Range)
 
-When the response carries a `Content-Range` header in `bytes` (the only range unit defined by RFC 9110), the emitter slices the body to the declared range. Any other unit (`items 0-9/100`...) is left to the application: the body is emitted as it is.
+When a `206` response carries a `Content-Range` header in `bytes` (the only range unit defined by RFC 9110), the emitter slices the body to the declared range. A body whose size is already the size of the range (relayed response, S3) is emitted as it is, and so is one with any other unit (`items 0-9/100`...).
+
+Give a sized body: when `getSize()` returns `null`, the body is taken for the whole representation and is sliced.
 
 ```php
 // The emitter reads Content-Range from the response and emits only the requested slice.

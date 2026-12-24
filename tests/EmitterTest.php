@@ -62,7 +62,7 @@ final class EmitterTest extends TestCase
         $emitter = new RecordingEmitter();
         $this->emit($this->createResponse(code: 404, reasonPhrase: 'Not Found'), $emitter);
 
-        $this->assertSame(['HTTP/1.1 404 Not Found', true, 404], $emitter->headers[0]);
+        $this->assertSame(['HTTP/1.1 404 Not Found', true, 404], $emitter->headers[count($emitter->headers) - 1]);
     }
 
     public function testEmitStatusLineWithoutReasonPhrase(): void
@@ -70,7 +70,7 @@ final class EmitterTest extends TestCase
         $emitter = new RecordingEmitter();
         $this->emit($this->createResponse(code: 299, reasonPhrase: ''), $emitter);
 
-        $this->assertSame(['HTTP/1.1 299', true, 299], $emitter->headers[0]);
+        $this->assertSame(['HTTP/1.1 299', true, 299], $emitter->headers[count($emitter->headers) - 1]);
     }
 
     public function testEmitHeadersOneLinePerValue(): void
@@ -83,11 +83,11 @@ final class EmitterTest extends TestCase
 
         $this->assertSame(
             [
-                ['Content-Type: text/html; charset=UTF-8', true, 0],
-                ['X-Multi: a', true, 0],
-                ['X-Multi: b', false, 0],
+                ['Content-Type: text/html; charset=UTF-8', true, 200],
+                ['X-Multi: a', true, 200],
+                ['X-Multi: b', false, 200],
             ],
-            array_slice($emitter->headers, 1)
+            array_slice($emitter->headers, 0, -1)
         );
     }
 
@@ -100,10 +100,10 @@ final class EmitterTest extends TestCase
 
         $this->assertSame(
             [
-                ['Set-Cookie: a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT', false, 0],
-                ['Set-Cookie: b=2', false, 0],
+                ['Set-Cookie: a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT', false, 200],
+                ['Set-Cookie: b=2', false, 200],
             ],
-            array_slice($emitter->headers, 1)
+            array_slice($emitter->headers, 0, -1)
         );
     }
 
@@ -157,6 +157,7 @@ final class EmitterTest extends TestCase
             'unknown total length'       => ['bytes 2-5/*', true, 8192, '2345'],
             'range larger than a chunk'  => ['bytes 1-8/10', true, 3, '12345678'],
             'range ending past the body' => ['bytes 8-20/10', true, 8192, '89'],
+            'range beyond any integer'   => ['bytes 0-99999999999999999999/*', true, 8192, '0123456789'],
             'non seekable body'          => ['bytes 2-5/10', false, 8192, '2345'],
             'unsatisfied range'          => ['bytes */10', true, 8192, '0123456789'],
             'unit is case-insensitive'   => ['BYTES 2-5/10', true, 8192, '2345'],
@@ -179,6 +180,67 @@ final class EmitterTest extends TestCase
         );
 
         $this->assertSame($expected, $this->emit($response, options: ['maxBufferLength' => $chunk]));
+    }
+
+    public function testStatusCodeIsRepeatedWithEveryHeader(): void
+    {
+        $emitter = new RecordingEmitter();
+        $this->emit($this->createResponse(headers: [
+            'Location' => ['/jobs/1'],
+            'WWW-Authenticate' => ['Bearer'],
+        ], code: 202, reasonPhrase: 'Accepted'), $emitter);
+
+        // Without it, PHP would answer 302, then 401.
+        $this->assertSame([202, 202, 202], array_column($emitter->headers, 2));
+    }
+
+    public function testBodyThatIsAlreadyTheRangeIsNotSlicedAgain(): void
+    {
+        $response = $this->createResponse('0123456789', ['Content-Range' => ['bytes 100-109/1000']], 206);
+
+        $this->assertSame('0123456789', $this->emit($response));
+    }
+
+    public function testContentRangeOnlyAppliesToPartialContent(): void
+    {
+        $response = $this->createResponse('0123456789', ['Content-Range' => ['bytes 0-3/10']]);
+
+        $this->assertSame('0123456789', $this->emit($response));
+    }
+
+    #[DataProvider('seekableProvider')]
+    public function testRangeOfAStreamReturningLessThanAsked(bool $seekable): void
+    {
+        $body = str_repeat('0123456789', 10);
+        $response = $this->createResponse($body, ['Content-Range' => ['bytes 5-94/100']], 206, seekable: $seekable);
+        /** @var StringStream $stream */
+        $stream = $response->getBody();
+        $stream->maxRead = 7;
+
+        $this->assertSame(substr($body, 5, 90), $this->emit($response));
+    }
+
+    /**
+     * @return array<string,array{bool}>
+     */
+    public static function seekableProvider(): array
+    {
+        return ['seekable' => [true], 'non seekable' => [false]];
+    }
+
+    public function testContentLengthIsDroppedAfterAStrayOutput(): void
+    {
+        $emitter = new RecordingEmitter();
+
+        ob_start();
+        ob_start();
+        echo 'debug ';
+        $emitter->emit($this->createResponse('ok', ['Content-Length' => ['2'], 'X-A' => ['1']]));
+        ob_end_flush();
+        $output = ob_get_clean();
+
+        $this->assertSame('debug ok', $output);
+        $this->assertSame(['X-A: 1', 'HTTP/1.1 200 OK'], array_column($emitter->headers, 0));
     }
 
     public function testHeadersAlreadySentThrowsByDefault(): void
@@ -238,5 +300,35 @@ final class EmitterTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
 
         new RecordingEmitter(['maxBufferLength' => $value]);
+    }
+
+    public function testRangeOfOneByte(): void
+    {
+        $response = $this->createResponse('0123456789', ['Content-Range' => ['bytes 4-4/*']], 206);
+
+        $this->assertSame('4', $this->emit($response));
+    }
+
+    public function testSmallestBuffer(): void
+    {
+        $this->assertSame('0123456789', $this->emit(
+            $this->createResponse('0123456789'),
+            options: ['maxBufferLength' => 1]
+        ));
+    }
+
+    public function testARangeOfANonSeekableBodyIsReadInChunks(): void
+    {
+        $response = $this->createResponse(
+            '0123456789',
+            ['Content-Range' => ['bytes 5-8/10']],
+            206,
+            seekable: false
+        );
+
+        $this->assertSame('5678', $this->emit($response, options: ['maxBufferLength' => 3]));
+        /** @var StringStream $body */
+        $body = $response->getBody();
+        $this->assertSame([3, 2, 3, 1], $body->readLengths);
     }
 }
