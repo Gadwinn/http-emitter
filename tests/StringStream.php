@@ -17,6 +17,7 @@ final class StringStream implements StreamInterface
      * @var list<int>
      */
     public array $readLengths = [];
+    public int $maxRead = PHP_INT_MAX;
 
     public function __construct(private string $content, private bool $seekable = true)
     {
@@ -87,7 +88,7 @@ final class StringStream implements StreamInterface
     public function read(int $length): string
     {
         $this->readLengths[] = $length;
-        $chunk = substr($this->content, $this->position, $length);
+        $chunk = substr($this->content, $this->position, min($length, $this->maxRead));
         $this->position += strlen($chunk);
 
         return $chunk;
